@@ -1,0 +1,240 @@
+# -*- coding: utf-8 -*-
+
+# Macro_Vase_Generator
+#
+# Author: Gemini
+# Version: 5.0 (User-Controlled Rotation Step)
+# Date: 2025-08-12
+#
+# DESCRIPTION:
+# This macro automates the creation of a series of sketches for generating a vase using a manual Additive Loft.
+# It requires two initial sketches:
+# 1. A "Base Sketch" - The cross-section shape of the vase (e.g., a circle on the XY plane).
+# 2. A "Profile Sketch" - A B-spline on the XZ plane defining the vase's profile. The Z-axis of this sketch
+#    represents the vase's height, and the X-axis represents its scale/radius.
+#
+# INSTRUCTIONS:
+# 1. Create your Base Sketch (e.g., a circle) on the XY plane.
+# 2. Create your Profile Sketch (a single B-spline) on the XZ plane.
+# 3. Create a Body in the Part Design workbench.
+# 4. Select the Body in the model tree.
+# 5. Select the Base Sketch first, then the Profile Sketch.
+# 6. Run the macro.
+# 7. Enter the desired total twist angle and maximum rotation per clone in the dialog.
+# 8. All generated sketches will be placed inside the active Body.
+# 9. Select all sketches within the Body and apply an Additive Loft from the Part Design workbench manually.
+
+import FreeCAD as App
+import FreeCADGui as Gui
+import Part
+import Sketcher
+import Draft
+import math
+
+# Import the correct Qt libraries for the UI based on FreeCAD version
+try:
+    from PySide6 import QtWidgets, QtCore
+except ImportError:
+    from PySide2 import QtWidgets, QtCore
+
+
+# --- UI Dialog Class ---
+class VaseInputDialog(QtWidgets.QDialog):
+    """
+    A dialog box to get user input for the vase parameters.
+    """
+    def __init__(self, parent=None):
+        super(VaseInputDialog, self).__init__(parent)
+
+        self.setWindowTitle("Vase Parameters")
+
+        # Layouts
+        layout = QtWidgets.QVBoxLayout(self)
+        form_layout = QtWidgets.QFormLayout()
+
+        # Input fields
+        self.twist_input = QtWidgets.QDoubleSpinBox()
+        self.twist_input.setRange(-1080.0, 1080.0)
+        self.twist_input.setValue(90.0)
+        self.twist_input.setSuffix(" deg")
+
+        self.rotation_step_input = QtWidgets.QDoubleSpinBox()
+        self.rotation_step_input.setRange(0.1, 180.0)
+        self.rotation_step_input.setValue(9.0)
+        self.rotation_step_input.setSuffix(" deg")
+
+        form_layout.addRow("Total Twist:", self.twist_input)
+        form_layout.addRow("Max Rotation per Clone:", self.rotation_step_input)
+
+        # Buttons
+        button_box = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel, self)
+        button_box.accepted.connect(self.accept)
+        button_box.rejected.connect(self.reject)
+
+        layout.addLayout(form_layout)
+        layout.addWidget(button_box)
+
+    def getValues(self):
+        """Returns the values from the input fields."""
+        return self.twist_input.value(), self.rotation_step_input.value()
+
+# --- Helper Functions ---
+
+def get_bspline_from_sketch(sketch_obj):
+    """
+    Finds and returns the first B-spline curve from a given sketch object.
+    """
+    for geo in sketch_obj.Geometry:
+        if isinstance(geo, Part.BSplineCurve):
+            return geo
+    return None
+
+def get_scale_factor_at_z(profile_bspline, total_height, base_x_radius, target_z_relative):
+    """
+    Calculates the scale factor by evaluating a point on the profile B-spline.
+    The profile is on the XZ plane, so we get the X-value based on the Z-value.
+    The B-spline parameter 'u' goes from 0 to 1, mapping to the curve's length.
+    We map the relative Z-height to this 'u' parameter.
+    """
+    if total_height == 0 or base_x_radius == 0:
+        return 1.0
+
+    # Calculate the B-spline parameter 'u' based on the target Z position.
+    u = target_z_relative / total_height
+
+    # Clamp u to be between 0 and 1 to prevent errors.
+    u = max(0.0, min(1.0, u))
+
+    # Get the vector point on the B-spline at parameter 'u'.
+    point_on_bspline = profile_bspline.value(u)
+
+    # The X-coordinate of this point is our new radius.
+    interpolated_x = point_on_bspline.x
+
+    return interpolated_x / base_x_radius
+
+# --- Main Execution Logic ---
+
+def main():
+    doc = App.ActiveDocument
+    if not doc:
+        App.Console.PrintError("Error: No active document. Please open or create a document.\n")
+        return
+
+    selection = Gui.Selection.getSelection()
+    if len(selection) != 3:
+        App.Console.PrintError("Error: Please select the Body, then the base sketch, then the profile sketch.\n")
+        return
+        
+    body = selection[0]
+    base_sketch = selection[1]
+    profile_sketch = selection[2]
+
+    # Verify selections
+    if body.TypeId != "PartDesign::Body":
+        App.Console.PrintError("Error: The first selected object must be a Part Design Body.\n")
+        return
+    if not all(hasattr(s, 'TypeId') and s.TypeId == 'Sketcher::SketchObject' for s in [base_sketch, profile_sketch]):
+        App.Console.PrintError("Error: The second and third selected objects must be sketches.\n")
+        return
+        
+    profile_bspline = get_bspline_from_sketch(profile_sketch)
+    if not profile_bspline:
+        App.Console.PrintError("Error: The profile sketch must contain one B-spline.\n")
+        return
+
+    profile_bb = profile_sketch.Shape.BoundBox
+    total_height = profile_bb.ZLength
+    z_min = profile_bb.ZMin
+
+    if total_height <= 0:
+        App.Console.PrintError("Error: The profile sketch must have a height (a non-zero dimension along the Z-axis).\n")
+        return
+        
+    App.Console.PrintMessage(f"Profile sketch detected. Vase height set to: {total_height:.2f} mm\n")
+
+    dialog = VaseInputDialog(Gui.getMainWindow())
+    if dialog.exec():
+        total_twist, max_rotation_per_step = dialog.getValues()
+    else:
+        App.Console.PrintMessage("Macro cancelled by user.\n")
+        return
+
+    base_x_radius = profile_bspline.value(0).x
+    if base_x_radius <= 0:
+        App.Console.PrintError("Error: The starting X-value (radius) of your profile B-spline must be greater than zero.\n")
+        return
+
+    num_steps = math.ceil(abs(total_twist) / max_rotation_per_step) if total_twist != 0 else 20
+    if num_steps < 2:
+        num_steps = 20
+        
+    step_height = total_height / num_steps
+    step_rotation = total_twist / num_steps
+
+    doc.openTransaction("Create Vase Sketches")
+    
+    # We will modify the original base sketch to have no AttachmentOffset
+    # and then add it to the body as the first item.
+    try:
+        # CORRECTED: Use body.OutList which is the correct property.
+        if base_sketch not in body.OutList:
+            base_sketch.AttachmentOffset = App.Placement()
+            body.addObject(base_sketch)
+            
+    except Exception as e:
+        App.Console.PrintError(f"An error occurred while moving the base sketch: {e}\n")
+        doc.abortTransaction()
+        return
+
+    try:
+        # Loop to create and modify clones
+        for i in range(1, int(num_steps) + 1):
+            
+            # Use Draft.clone to create a copy that is an independent object
+            cloned_sketch = Draft.clone(base_sketch)
+            cloned_sketch.Label = f"Vase_Section_{i:03d}"
+
+            current_z_pos = z_min + (i * step_height)
+            current_twist = i * step_rotation
+            
+            # Calculate the scaling factor for the current height
+            scale_factor = get_scale_factor_at_z(profile_bspline, total_height, base_x_radius, current_z_pos - z_min)
+            
+            if scale_factor <= 0:
+                App.Console.PrintWarning(f"Warning: Scale factor became zero or negative at step {i}. Clamping to 0.01.\n")
+                scale_factor = 0.01
+            
+            # Use the existing Placement object of the clone
+            placement = cloned_sketch.Placement
+            
+            # Set the position (translation)
+            placement.Base = App.Vector(0, 0, current_z_pos)
+            
+            # Set the rotation
+            placement.Rotation = App.Rotation(App.Vector(0, 0, 1), current_twist)
+            
+            # Set the scaling factors
+            cloned_sketch.Scale = (scale_factor, scale_factor, 1.0)
+            
+            # Reassign the modified placement back to the object
+            cloned_sketch.Placement = placement
+            
+            # Move the cloned sketch into the active body
+            body.addObject(cloned_sketch)
+            
+    except Exception as e:
+        App.Console.PrintError(f"An error occurred: {e}\n")
+        doc.abortTransaction()
+        return
+        
+    finally:
+        doc.commitTransaction()
+        doc.recompute()
+        Gui.SendMsgToActiveView("ViewFit")
+        # The total number of sketches is num_steps + 1 (for the base sketch).
+        App.Console.PrintMessage(f"Successfully created {int(num_steps) + 1} sketches for the vase.\n")
+
+
+if __name__ == "__main__":
+    main()
